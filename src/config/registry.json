@@ -1,0 +1,27 @@
+{
+  "vue-pwa-template": {
+    "label": "Vue PWA Template",
+    "docsUrl": "https://aganov.dev/en/docs/guides/templates/vue-pwa-template",
+    "repoUrl": "https://github.com/davidaganov/vue-pwa-template"
+  },
+  "vue-modern-template": {
+    "label": "Vue Modern Template",
+    "docsUrl": "https://aganov.dev/en/docs/guides/templates/vue-modern-template",
+    "repoUrl": "https://github.com/davidaganov/vue-modern-template"
+  },
+  "vue-lynx-template": {
+    "label": "Vue Lynx Template",
+    "docsUrl": "https://aganov.dev/en/docs/guides/templates/vue-lynx-template",
+    "repoUrl": "https://github.com/davidaganov/vue-lynx-template"
+  },
+  "astro-clean-template": {
+    "label": "Astro Clean Template",
+    "docsUrl": "https://aganov.dev/en/docs/guides/templates/astro-clean-template",
+    "repoUrl": "https://github.com/davidaganov/astro-clean-template"
+  },
+  "nuxt-modern-template": {
+    "label": "Nuxt Modern Template",
+    "docsUrl": "https://aganov.dev/en/docs/guides/templates/nuxt-modern-template",
+    "repoUrl": "https://github.com/davidaganov/nuxt-modern-template"
+  }
+}

@@ -2,22 +2,17 @@
 /**
  * Batch-generate template variants under `.stack-gen/` for local DX.
  *
- * See package.json: gen:all, gen:vue-pwa, gen:vue-modern, gen:vue-lynx, gen:astro, gen:nuxt-modern
+ * Variants are derived from each template's `stack.json` manifest, so new
+ * templates and features need no changes here.
  */
 import { execSync } from "node:child_process"
 import fs from "node:fs"
 import path from "node:path"
 import { fileURLToPath } from "node:url"
-import minimist from "minimist"
-import {
-  expandVariantsForTemplate,
-  FIXTURE_VARIANTS,
-  getFixtureVariantFlags,
-  variantAppliesToTemplate
-} from "../src/config/fixtures.ts"
-import { getTemplate, TEMPLATES } from "../src/config/templates.ts"
+import { buildVariantsForTemplate } from "../src/config/fixtures.ts"
+import { listTemplateIds, REGISTRY } from "../src/config/registry.ts"
 import { generateProject } from "../src/core/generator.ts"
-import { resolveTemplateSource } from "../src/core/resolver.ts"
+import { disposeTemplates, loadTemplate } from "../src/core/manifest.ts"
 import { linkNodeModules } from "./lib/link-node-modules.mjs"
 import { mergePackageJsonFiles } from "./lib/merge-package-json.mjs"
 
@@ -25,7 +20,17 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url))
 const STACK_ROOT = path.resolve(__dirname, "..")
 const OUT_ROOT = path.join(STACK_ROOT, ".stack-gen")
 
-const scriptHintAll = "npm run gen:all"
+const parseArgs = (argv) => {
+  const flags = new Set()
+  const opts = {}
+  for (const arg of argv) {
+    if (!arg.startsWith("--")) continue
+    const [key, value] = arg.slice(2).split("=")
+    if (value === undefined) flags.add(key)
+    else opts[key] = value
+  }
+  return { flags, opts }
+}
 
 const printStackHelp = () => {
   console.log(`
@@ -37,101 +42,38 @@ const printStackHelp = () => {
     stack                        # CLI (local link)
 
   GENERATION (.stack-gen/)
-    npm run gen:all              # all templates × all variants
-    npm run gen:vue-pwa          # gen:vue-modern | gen:vue-lynx | gen:astro | gen:nuxt-modern
+    npm run gen:all              # all registry templates × all variants
+    npm run gen -- --template <id>
     --install                    # wipe that template's _deps/, merge pkg, npm install once
     --help                       # variant flags & paths for this preset
 
     npm run gen:all -- --install
-    npm run gen:astro -- --full --empty
-    npm run gen:vue-pwa -- --config-i18n --install
-    npm run gen:vue-lynx -- --help
-
-    node scripts/generate-fixtures.mjs --list
+    npm run gen -- --template astro-clean-template --full --empty
+    npm run gen -- --template vue-pwa-template --config-i18n --install
 
   MAINTENANCE
-    src/config/templates.json    # catalog
-    https://github.com/davidaganov/stack/blob/main/GUIDLINE.md
+    src/config/registry.json     # template registry (id, label, repoUrl)
+    <template repo>/stack.json   # template manifest (features, architectures, …)
+    GUIDLINE.md                  # maintenance guide
 `)
 }
 
-const printHelpBrief = () => {
-  printStackHelp()
-  console.log(`
-Fixture generator — writes under ${OUT_ROOT}/
-
-npm scripts (pass flags after -- so npm forwards them):
-  ${scriptHintAll} [-- VARIANT FLAGS…]
-  npm run gen:vue-pwa [-- VARIANT FLAGS…]
-  npm run gen:vue-modern [-- VARIANT FLAGS…]
-  npm run gen:vue-lynx [-- VARIANT FLAGS…]
-  npm run gen:astro [-- VARIANT FLAGS…]
-  npm run gen:nuxt-modern [-- VARIANT FLAGS…]
-  Multi-arch templates: config-flat-<feature>, config-layered-<feature>, full-flat, full-layered, …
-
-Help for each preset:
-  ${scriptHintAll} -- --help
-  npm run gen:vue-pwa -- --help
-
-Other:
-  node scripts/generate-fixtures.mjs --list    template ids + variant ids
-
-Always pass script-only flags after double hyphen, e.g.:
-  ${scriptHintAll} -- --install
-  npm run gen:astro -- --full --install
-`)
-}
-
-const printHelpAll = () => {
-  const variantFlags = FIXTURE_VARIANTS.flatMap((v) => v.flags.map((f) => `--${f}`)).join(" ")
-
-  console.log(`
-${scriptHintAll} — generate EVERY catalog template × EVERY variant that applies
-
-Output layout:
-  ${OUT_ROOT}/<template-id>/<variant-id>/
-
-Shared dependencies per template (not shared across templates):
-  ${OUT_ROOT}/<template-id>/_deps/package.json   (merged deps from all generated variants)
-  ${OUT_ROOT}/<template-id>/_deps/node_modules    → linked into each variant as node_modules
-
-Flags:
-  --install              Delete ONLY this run's template folder(s) _deps/, merge package.json, npm install once per template that ran.
-                         Templates you did NOT run are untouched (e.g. after gen:all --install, later gen:astro --install only refreshes Astro _deps).
-
-Variant filters (optional; default = all variants that apply to each template):
-  ${variantFlags}
-
-Examples:
-  ${scriptHintAll}
-  ${scriptHintAll} -- --install
-  ${scriptHintAll} -- --full --empty
-
-Configurable templates are listed in src/config/templates.json
-`)
-}
-
-const printHelpTemplate = (templateId) => {
-  const meta = TEMPLATES[templateId]
-  const mods = meta.features.map((f) => `  • ${f.value} — ${f.label}`).join("\n")
-  const variants = FIXTURE_VARIANTS.filter((v) => variantAppliesToTemplate(v, templateId))
-  const npmCmd =
-    getTemplate(templateId).genScript ??
-    `node scripts/generate-fixtures.mjs --template ${templateId}`
+const printHelpTemplate = (templateId, template) => {
+  const entry = REGISTRY[templateId]
+  const mods = template.features.map((f) => `  • ${f.value} — ${f.label}`).join("\n")
+  const variants = buildVariantsForTemplate(template)
 
   const variantLines = variants
-    .flatMap((v) => {
-      const expanded = expandVariantsForTemplate([v], templateId)
-      return expanded.map(
-        (ev) => `  ${v.flags.map((f) => `--${f}`).join(", ")}\n      folder: ${ev.id}/ — ${v.blurb}`
-      )
-    })
+    .map(
+      (v) =>
+        `  --${v.id}\n      folder: ${v.id}/ — ${v.buildMode} (${v.optionalFeatures.join(", ") || "no optional features"})`
+    )
     .join("\n")
 
   console.log(`
-${npmCmd} — fixtures for ${templateId}
+npm run gen -- --template ${templateId} — fixtures for ${templateId}
 
-Title: ${meta.label}
+Title: ${entry?.label ?? template.label}
 
 Optional modules (for prompts / full preset):
 ${mods}
@@ -149,9 +91,25 @@ Variants (default: generate all listed below):
 ${variantLines}
 
 Examples:
-  ${npmCmd}
-  ${npmCmd} -- --full --empty
-  ${npmCmd} -- --install
+  npm run gen -- --template ${templateId}
+  npm run gen -- --template ${templateId} --full --empty
+  npm run gen -- --template ${templateId} --install
+`)
+}
+
+const printHelpBrief = () => {
+  printStackHelp()
+  console.log(`
+Fixture generator — writes under ${OUT_ROOT}/
+
+  npm run gen:all [-- VARIANT FLAGS…]
+  npm run gen -- --template <template-id> [-- VARIANT FLAGS…]
+
+Other:
+  npm run gen -- --list    template ids
+
+Always pass script-only flags after double hyphen, e.g.:
+  npm run gen:all -- --install
 `)
 }
 
@@ -202,106 +160,79 @@ const runTemplateBatch = async ({ templateId, variants, installShared }) => {
 
   wipeVariantDirs(templateRoot, variantIds, installShared)
 
-  const { sourcePath, tmpDir } = await resolveTemplateSource(templateId, { stackRoot: STACK_ROOT })
-  try {
-    const variantDirs = []
+  await loadTemplate(templateId, { stackRoot: STACK_ROOT })
+  const variantDirs = []
 
-    for (const v of variants) {
-      const targetDir = path.join(templateRoot, v.id)
-      console.log(`generate ${templateId}/${v.id} (${v.buildMode})`)
+  for (const v of variants) {
+    const targetDir = path.join(templateRoot, v.id)
+    console.log(`generate ${templateId}/${v.id} (${v.buildMode})`)
 
-      await generateProject({
-        stackRoot: STACK_ROOT,
-        templateName: templateId,
-        projectName: `${templateId}-${v.id}`,
-        targetDir,
-        buildMode: v.buildMode,
-        architecture: v.architecture,
-        optionalFeatures: v.optionalFeatures(templateId),
-        install: false,
-        quiet: true,
-        sourcePath
-      })
+    await generateProject({
+      stackRoot: STACK_ROOT,
+      templateName: templateId,
+      projectName: `${templateId}-${v.id}`,
+      targetDir,
+      buildMode: v.buildMode,
+      architecture: v.architecture,
+      optionalFeatures: v.optionalFeatures,
+      install: false,
+      quiet: true
+    })
 
-      variantDirs.push(targetDir)
-    }
-
-    ensureSharedDeps(templateRoot, variantDirs, installShared)
-  } finally {
-    if (tmpDir && fs.existsSync(tmpDir)) {
-      fs.rmSync(tmpDir, { recursive: true, force: true })
-    }
+    variantDirs.push(targetDir)
   }
-}
 
-const pickVariantsFromArgv = (argv) => {
-  const requested = new Set()
-  for (const v of FIXTURE_VARIANTS) {
-    const hit = v.flags.some((f) => argv[f] === true)
-    if (hit) requested.add(v.id)
-  }
-  if (requested.size === 0) return FIXTURE_VARIANTS
-  return FIXTURE_VARIANTS.filter((v) => requested.has(v.id))
+  ensureSharedDeps(templateRoot, variantDirs, installShared)
 }
 
 const main = async () => {
-  const argv = minimist(process.argv.slice(2), {
-    boolean: ["all", "install", "help", "list", "stack-help", ...getFixtureVariantFlags()],
-    string: ["template", "t"],
-    alias: { t: "template", h: "help" }
-  })
+  const { flags, opts } = parseArgs(process.argv.slice(2))
 
-  if (argv["stack-help"]) {
+  if (flags.has("stack-help")) {
     printStackHelp()
     process.exit(0)
   }
 
-  if (argv.help) {
-    if (argv.all) {
-      printHelpAll()
-      process.exit(0)
-    }
-    const tid = argv.template || argv.t
+  if (flags.has("help") || flags.has("h")) {
+    const tid = opts.template ?? opts.t
     if (tid) {
-      if (!Object.keys(TEMPLATES).includes(tid)) {
+      if (!REGISTRY[tid]) {
         console.error(`Unknown template: ${tid}`)
         process.exit(1)
       }
-      printHelpTemplate(tid)
+      const { template } = await loadTemplate(tid, { stackRoot: STACK_ROOT })
+      printHelpTemplate(tid, template)
       process.exit(0)
     }
     printHelpBrief()
     process.exit(0)
   }
 
-  if (argv.list) {
-    console.log("Templates:", Object.keys(TEMPLATES).join(", "))
-    console.log(
-      "Base variants:",
-      FIXTURE_VARIANTS.map((v) => `${v.id} (${v.flags.join(", ")})`).join("\n")
-    )
-    for (const templateId of Object.keys(TEMPLATES)) {
-      const architectures = TEMPLATES[templateId]?.architectures
-      if (architectures?.length > 1) {
-        const ids = expandVariantsForTemplate(FIXTURE_VARIANTS, templateId).map((v) => v.id)
-        console.log(`${templateId} fixture folders:`, ids.join(", "))
-      }
+  if (flags.has("list")) {
+    console.log("Templates:", listTemplateIds().join(", "))
+    for (const templateId of listTemplateIds()) {
+      const { template } = await loadTemplate(templateId, { stackRoot: STACK_ROOT })
+      console.log(
+        `${templateId}: ${buildVariantsForTemplate(template)
+          .map((v) => v.id)
+          .join(", ")}`
+      )
     }
     process.exit(0)
   }
 
-  const installShared = argv.install === true
-  const variantFilter = pickVariantsFromArgv(argv)
+  const installShared = flags.has("install")
+  const templateId = opts.template ?? opts.t
 
   let templates = []
-  if (argv.all) {
-    templates = Object.keys(TEMPLATES)
-  } else if (argv.template || argv.t) {
-    templates = [argv.template || argv.t]
-    if (!Object.keys(TEMPLATES).includes(templates[0])) {
-      console.error(`Unknown template: ${templates[0]}`)
+  if (flags.has("all")) {
+    templates = listTemplateIds()
+  } else if (templateId) {
+    if (!REGISTRY[templateId]) {
+      console.error(`Unknown template: ${templateId}`)
       process.exit(1)
     }
+    templates = [templateId]
   } else {
     printHelpBrief()
     process.exit(2)
@@ -309,20 +240,24 @@ const main = async () => {
 
   fs.mkdirSync(OUT_ROOT, { recursive: true })
 
-  for (const templateId of templates) {
-    const variants = expandVariantsForTemplate(
-      variantFilter.filter((v) => variantAppliesToTemplate(v, templateId)),
-      templateId
-    )
-    if (variants.length === 0) {
-      console.warn(`No variants apply to ${templateId}; skipping.`)
-      continue
+  try {
+    for (const id of templates) {
+      const { template } = await loadTemplate(id, { stackRoot: STACK_ROOT })
+      const requested = buildVariantsForTemplate(template).filter((v) => flags.has(v.id))
+      const variants =
+        flags.size === 0 || [...flags].every((f) => ["all", "install"].includes(f))
+          ? buildVariantsForTemplate(template)
+          : requested
+
+      if (variants.length === 0) {
+        console.warn(`No variants match flags for ${id}; skipping.`)
+        continue
+      }
+
+      await runTemplateBatch({ templateId: id, variants, installShared })
     }
-    await runTemplateBatch({
-      templateId,
-      variants,
-      installShared
-    })
+  } finally {
+    disposeTemplates()
   }
 
   console.log(`\nDone. Output: ${OUT_ROOT}`)
@@ -330,5 +265,6 @@ const main = async () => {
 
 main().catch((err) => {
   console.error(err)
+  disposeTemplates()
   process.exit(1)
 })

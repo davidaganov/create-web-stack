@@ -1,8 +1,14 @@
 {
   "name": "@davidaganov/stack",
-  "version": "1.2.1",
-  "description": "Interactive CLI to create modern web projects",
+  "version": "1.3.0",
   "type": "module",
+  "description": "Interactive CLI to create modern web projects",
+  "exports": {
+    "./api": {
+      "types": "./dist/api.d.ts",
+      "default": "./dist/api.js"
+    }
+  },
   "bin": {
     "stack": "index.js"
   },
@@ -41,7 +47,7 @@
   },
   "scripts": {
     "dev": "tsx index.ts",
-    "build": "tsup index.ts --format esm --clean --minify --dts && node -e \"fs.copyFileSync('src/config/templates.json', 'dist/templates.json')\"",
+    "build": "tsup index.ts api.ts --format esm --clean --minify --dts",
     "help": "tsx scripts/generate-fixtures.mjs --stack-help",
     "lint": "eslint .",
     "lint:fix": "eslint . --fix",
@@ -50,12 +56,8 @@
     "test": "vitest run",
     "test:watch": "vitest",
     "test:coverage": "vitest run --coverage",
-    "gen:all": "tsx scripts/generate-fixtures.mjs --all",
-    "gen:vue-pwa": "tsx scripts/generate-fixtures.mjs --template vue-pwa-template",
-    "gen:vue-modern": "tsx scripts/generate-fixtures.mjs --template vue-modern-template",
-    "gen:vue-lynx": "tsx scripts/generate-fixtures.mjs --template vue-lynx-template",
-    "gen:astro": "tsx scripts/generate-fixtures.mjs --template astro-clean-template",
-    "gen:nuxt-modern": "tsx scripts/generate-fixtures.mjs --template nuxt-modern-template"
+    "gen": "tsx scripts/generate-fixtures.mjs",
+    "gen:all": "tsx scripts/generate-fixtures.mjs --all"
   },
   "publishConfig": {
     "access": "public"

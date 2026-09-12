@@ -2,12 +2,15 @@ import fs from "node:fs"
 import { outro } from "@clack/prompts"
 import { beforeEach, describe, expect, it, vi } from "vitest"
 import * as generator from "@/core/generator"
+import * as manifest from "@/core/manifest"
 import * as prompts from "@/prompts"
 import { main } from "@/main"
 
 vi.mock("node:fs")
-vi.mock("@/config/templates", () => ({
-  TEMPLATES: { t: { label: "T", docsUrl: "https://example.com" } }
+vi.mock("@/config/registry", () => ({
+  REGISTRY: { t: { label: "T", docsUrl: "https://example.com" } },
+  getRegistryEntry: vi.fn(() => ({ label: "T", docsUrl: "https://example.com" })),
+  listTemplateIds: vi.fn(() => ["t"])
 }))
 vi.mock("@clack/prompts", () => ({
   outro: vi.fn(),
@@ -16,6 +19,9 @@ vi.mock("@clack/prompts", () => ({
 }))
 vi.mock("@/core/generator", () => ({
   generateProject: vi.fn().mockResolvedValue({ installFailed: false })
+}))
+vi.mock("@/core/manifest", () => ({
+  disposeTemplates: vi.fn()
 }))
 vi.mock("@/prompts", () => ({
   runPrompts: vi.fn()
@@ -43,6 +49,7 @@ describe("main", () => {
 
     expect(generator.generateProject).toHaveBeenCalled()
     expect(prompts.runPrompts).toHaveBeenCalled()
+    expect(manifest.disposeTemplates).toHaveBeenCalled()
   })
 
   it("should exit if directory exists", async () => {

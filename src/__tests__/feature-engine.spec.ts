@@ -1,255 +1,248 @@
 import fs from "node:fs"
-import { beforeEach, describe, expect, it, vi } from "vitest"
+import os from "node:os"
+import path from "node:path"
+import { afterEach, beforeEach, describe, expect, it } from "vitest"
 import {
-  applyFeaturePatches,
   applyFeatures,
-  applyPackageJsonChanges,
   cleanupMarkers,
   clearFeaturePatchCache,
-  copyFeatureFiles,
-  findExistingPatchTarget,
   resolveFeatures,
   shouldCopyFeaturePath
 } from "@/core/feature-engine"
+import { resolveArchitecture } from "@/core/features"
+import { readTemplateManifest } from "@/core/manifest"
+import type { Template } from "@/types"
 
-vi.mock("@/config/templates", () => ({
-  getTemplate: vi.fn(() => ({
-    architectures: [{ value: "flat" }]
-  })),
-  orderResolvedFeatures: (_templateName: string, features: string[]) => features,
-  computeSelectedFeatures: vi.fn(() => ["feat-1"]),
-  getFeatureAliases: vi.fn(() => ({}))
-}))
+let tmpDir: string
 
-const NUXT_LAYERED_ALLOWLIST = [
-  "app/__tests__/",
-  "app/composables/",
-  "app/utils/",
-  "app/config/",
-  "app/stores/",
-  "app/components/OgImage/"
-]
+const write = (rel: string, content: string): void => {
+  const file = path.join(tmpDir, rel)
+  fs.mkdirSync(path.dirname(file), { recursive: true })
+  fs.writeFileSync(file, content)
+}
 
-vi.mock("node:fs")
+const read = (rel: string): string => fs.readFileSync(path.join(tmpDir, rel), "utf-8")
+
+const syntheticManifest = (): object => ({
+  label: "Synthetic",
+  features: [
+    { value: "tailwind", label: "Tailwind", default: true },
+    { value: "pinia", label: "Pinia" }
+  ],
+  demoPagesFeature: "demo-pages"
+})
+
+/**
+ * Fake template source:
+ *   template-empty/           — src/main.ts with markers
+ *   features/demo-pages/      — baseline with overwrite + patches
+ *   features/tailwind/        — overwrite + marker patch + requires
+ *   features/pinia/           — marker patch + packageJson
+ */
+const writeSyntheticSource = (): string => {
+  write("source/stack.json", JSON.stringify(syntheticManifest()))
+  write("source/template-empty/src/main.ts", "// @webstack:import\n// @webstack:use\n")
+  write(
+    "source/features/demo-pages/patch.json",
+    JSON.stringify({
+      copy: ["src/router.ts"],
+      overwrite: ["src/main.ts"],
+      packageJson: { dependencies: ["vue-router"] }
+    })
+  )
+  write("source/features/demo-pages/src/router.ts", "export const router = {}\n")
+  write("source/features/demo-pages/src/main.ts", "// base main\n// @webstack:use\n")
+  write(
+    "source/features/tailwind/patch.json",
+    JSON.stringify({
+      requires: ["demo-pages"],
+      overwrite: ["src/main.ts"],
+      patches: [
+        {
+          file: "src/main.ts",
+          action: "insert-before-marker",
+          marker: "// @webstack:use",
+          lines: ['import "tailwind"']
+        }
+      ],
+      packageJson: { devDependencies: ["tailwindcss"] }
+    })
+  )
+  write("source/features/tailwind/src/main.ts", "// tailwind main\n// @webstack:use\n")
+  write(
+    "source/features/pinia/patch.json",
+    JSON.stringify({
+      patches: [
+        {
+          file: "src/main.ts",
+          action: "insert-before-marker",
+          marker: "// @webstack:use",
+          lines: ["app.use(pinia)"]
+        }
+      ],
+      packageJson: { dependencies: ["pinia"], scripts: { test: "vitest" } }
+    })
+  )
+  return path.join(tmpDir, "source")
+}
+
+const syntheticTemplate = (): Template => readTemplateManifest(writeSyntheticSource(), "synthetic")
+
+const applyAll = (selected: string[], template = syntheticTemplate()): string[] =>
+  applyFeatures(
+    selected,
+    template,
+    path.join(tmpDir, "source", "features"),
+    path.join(tmpDir, "target"),
+    resolveArchitecture(template)
+  )
 
 describe("core/feature-engine", () => {
   beforeEach(() => {
-    vi.clearAllMocks()
+    tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "stack-engine-"))
     clearFeaturePatchCache()
+    writeSyntheticSource()
+    // simulate the project baseline that template-empty would have provided
+    write("target/src/main.ts", "// empty\n// @webstack:use\n")
+  })
+
+  afterEach(() => {
+    fs.rmSync(tmpDir, { recursive: true, force: true })
   })
 
   describe("resolveFeatures", () => {
-    it("should resolve features with dependencies in topological order", () => {
-      vi.mocked(fs.existsSync).mockReturnValue(true)
-      vi.mocked(fs.readFileSync).mockImplementation((p: any) => {
-        if (p.includes("feat-a")) return JSON.stringify({ requires: ["feat-b"] })
-        if (p.includes("feat-b")) return JSON.stringify({ requires: [] })
-        return "{}"
-      })
-
-      const resolved = resolveFeatures(["feat-a"], "featuresDir")
-      expect(resolved).toEqual(["feat-b", "feat-a"])
+    it("should resolve requires in topological order", () => {
+      const order = resolveFeatures(["tailwind", "pinia"], path.join(tmpDir, "source", "features"))
+      expect(order).toEqual(["demo-pages", "tailwind", "pinia"])
     })
 
     it("should throw on circular dependencies", () => {
-      vi.mocked(fs.existsSync).mockReturnValue(true)
-      vi.mocked(fs.readFileSync).mockImplementation((p: any) => {
-        if (p.includes("feat-a")) return JSON.stringify({ requires: ["feat-b"] })
-        if (p.includes("feat-b")) return JSON.stringify({ requires: ["feat-a"] })
-        return "{}"
-      })
-
-      expect(() => resolveFeatures(["feat-a"], "featuresDir")).toThrow("Circular dependency")
+      write("source2/features/a/patch.json", JSON.stringify({ requires: ["b"] }))
+      write("source2/features/b/patch.json", JSON.stringify({ requires: ["a"] }))
+      expect(() => resolveFeatures(["a"], path.join(tmpDir, "source2", "features"))).toThrow(
+        /Circular dependency/
+      )
     })
   })
 
   describe("shouldCopyFeaturePath", () => {
-    it("should skip layers paths for flat architecture", () => {
-      expect(shouldCopyFeaturePath("layers/base/app/pages/index.vue", "flat")).toBe(false)
-      expect(shouldCopyFeaturePath("app/pages/index.vue", "flat")).toBe(true)
-    })
+    const nuxtLike = (
+      overrides: Partial<Template>
+    ): { template: Template; arch: ReturnType<typeof resolveArchitecture> } => {
+      const template: Template = {
+        id: "nuxt-like",
+        label: "Nuxt",
+        contentRoot: "app",
+        contentRoots: ["app", "layers"],
+        marker: "@webstack",
+        features: [],
+        ...overrides
+      }
+      return { template, arch: resolveArchitecture(template, "flat") }
+    }
 
-    it("should skip flat app UI paths for layered architecture", () => {
-      expect(
-        shouldCopyFeaturePath(
-          "app/components/pages/home/HomeHero.vue",
-          "layered",
-          NUXT_LAYERED_ALLOWLIST
-        )
-      ).toBe(false)
-      expect(
-        shouldCopyFeaturePath("app/composables/useSiteHead.ts", "layered", NUXT_LAYERED_ALLOWLIST)
-      ).toBe(true)
-      expect(
-        shouldCopyFeaturePath("layers/base/app/pages/index.vue", "layered", NUXT_LAYERED_ALLOWLIST)
-      ).toBe(true)
-    })
-  })
-
-  describe("copyFeatureFiles", () => {
-    it("should copy src and extra files", async () => {
-      vi.mocked(fs.existsSync).mockReturnValue(true)
-      vi.mocked(fs.readFileSync).mockReturnValue(JSON.stringify({ copy: ["extra.txt"] }))
-      vi.mocked(fs.readdirSync).mockReturnValue([])
-      vi.mocked(fs.statSync).mockReturnValue({ isDirectory: () => false } as any)
-
-      await copyFeatureFiles("feat", "featuresDir", "target")
-      expect(fs.copyFileSync).toHaveBeenCalled()
-    })
-  })
-
-  describe("applyFeaturePatches", () => {
-    it("should apply patches correctly", () => {
-      vi.mocked(fs.existsSync).mockReturnValue(true)
-      vi.mocked(fs.readFileSync).mockImplementation((p: any) => {
-        if (p.includes("patch.json"))
-          return JSON.stringify({
-            patches: [
-              { file: "App.vue", action: "insert-after", marker: "<script>", content: "c1" },
-              { file: "App.vue", action: "insert-before", marker: "</script>", content: "c2" },
-              { file: "App.vue", action: "replace", marker: "OLD", content: "NEW" },
-              { file: "App.vue", action: "replace-entire", content: "WHOLE" }
-            ],
-            remove: ["old-file.txt"]
-          })
-        if (p.includes("App.vue")) return "<script>\nOLD\n</script>"
-        return "{}"
+    it("should skip layer paths when the architecture excludes them", () => {
+      const { template, arch } = nuxtLike({
+        architectures: [
+          { value: "flat", label: "Flat", contentRoots: ["app"] },
+          { value: "layered", label: "Layered", contentRoots: ["app", "layers"] }
+        ]
       })
-
-      applyFeaturePatches("feat", "featuresDir", "target")
-      expect(fs.writeFileSync).toHaveBeenCalledWith(
-        expect.stringContaining("App.vue"),
-        "WHOLE",
-        "utf-8"
-      )
-      expect(fs.rmSync).toHaveBeenCalledWith(
-        expect.stringContaining("old-file.txt"),
-        expect.objectContaining({ recursive: true, force: true })
-      )
+      expect(shouldCopyFeaturePath("layers/base/app/pages/index.vue", template, arch)).toBe(false)
+      expect(shouldCopyFeaturePath("app/pages/index.vue", template, arch)).toBe(true)
     })
 
-    it("should match html markers across line breaks", () => {
-      vi.mocked(fs.existsSync).mockReturnValue(true)
-      vi.mocked(fs.readFileSync).mockImplementation((p: unknown) => {
-        const path = String(p)
-        if (path.includes("patch.json")) {
-          return JSON.stringify({
-            patches: [
-              {
-                file: "src/components/pages/home/HomeHero.vue",
-                action: "replace-marker",
-                marker: "<!-- @webstack:hero-badge -->Template v{{ appVersion }}",
-                lines: ["{{ $t(\"home.badge\", { version: appVersion }) }}"]
-              }
-            ]
-          })
-        }
-        return `<span>
-      <!-- @webstack:hero-badge -->
-      Template v{{ appVersion }}
-    </span>`
+    it("should restrict contentRoot paths by allowlist when present", () => {
+      const { template } = nuxtLike({
+        architectures: [
+          {
+            value: "layered",
+            label: "Layered",
+            contentRoots: ["app", "layers"],
+            contentRootAllowlist: ["app/composables/"]
+          }
+        ]
       })
-
-      applyFeaturePatches("i18n", "featuresDir", "target")
-
-      expect(fs.writeFileSync).toHaveBeenCalledWith(
-        expect.stringContaining("HomeHero.vue"),
-        expect.stringContaining('{{ $t("home.badge", { version: appVersion }) }}'),
-        "utf-8"
-      )
-    })
-  })
-
-  describe("applyPackageJsonChanges", () => {
-    it("should merge deps and scripts", () => {
-      vi.mocked(fs.existsSync).mockReturnValue(true)
-      vi.mocked(fs.readFileSync).mockImplementation((p: any) => {
-        if (p.includes("package.json")) return JSON.stringify({ dependencies: {} })
-        return JSON.stringify({
-          packageJson: { dependencies: ["lodash"], scripts: { start: "node index.js" } }
-        })
-      })
-
-      applyPackageJsonChanges(["feat"], "featuresDir", "target")
-
-      const saved = JSON.parse(vi.mocked(fs.writeFileSync).mock.calls[0][1] as string)
-      expect(saved.dependencies.lodash).toBe("latest")
-    })
-  })
-
-  describe("cleanupMarkers", () => {
-    it("should remove various marker types", () => {
-      vi.mocked(fs.existsSync).mockReturnValue(true)
-      vi.mocked(fs.statSync).mockReturnValue({ isDirectory: () => false } as any)
-      vi.mocked(fs.readFileSync).mockReturnValue(
-        "/* @webstack:c */ // @webstack:l <!-- @webstack:h -->\nKeep"
-      )
-
-      cleanupMarkers("target/App.vue")
-      expect(fs.writeFileSync).toHaveBeenCalledWith(
-        expect.any(String),
-        expect.stringContaining("Keep"),
-        "utf-8"
-      )
+      const arch = resolveArchitecture(template, "layered")
+      expect(shouldCopyFeaturePath("app/composables/useX.ts", template, arch)).toBe(true)
+      expect(shouldCopyFeaturePath("app/components/Home.vue", template, arch)).toBe(false)
+      expect(shouldCopyFeaturePath("layers/ui/app/Home.vue", template, arch)).toBe(true)
     })
 
-    it("should recurse into directories", () => {
-      vi.mocked(fs.existsSync).mockReturnValue(true)
-      vi.mocked(fs.statSync)
-        .mockReturnValueOnce({ isDirectory: () => true } as any)
-        .mockReturnValueOnce({ isDirectory: () => false } as any)
-      vi.mocked(fs.readdirSync).mockReturnValue(["file.ts"] as any)
-      vi.mocked(fs.readFileSync).mockReturnValue("data")
-
-      cleanupMarkers("target")
-      expect(fs.readFileSync).toHaveBeenCalledTimes(1)
-    })
-  })
-
-  describe("findExistingPatchTarget", () => {
-    it("should not remap app/types/ in layered mode (avoids duplicate type patches)", () => {
-      vi.mocked(fs.existsSync).mockReturnValue(false)
-
-      expect(findExistingPatchTarget("app/types/index.ts", "target", "layered")).toBeNull()
-    })
-
-    it("should not remap app/layouts/ in layered mode (avoids duplicate layout patches)", () => {
-      vi.mocked(fs.existsSync).mockImplementation((p: any) => {
-        const s = String(p)
-        if (s.endsWith("layers\\base\\app\\layouts\\default.vue")) return true
-        return false
-      })
-
-      expect(findExistingPatchTarget("app/layouts/default.vue", "target", "layered")).toBeNull()
-    })
-
-    it("should not remap app/components/ in layered mode (use explicit layers/base paths)", () => {
-      vi.mocked(fs.existsSync).mockImplementation((p: any) => {
-        const s = String(p)
-        if (s.endsWith("layers\\base\\app\\components\\pages\\home\\HomeHero.vue")) return true
-        return false
-      })
-
-      expect(
-        findExistingPatchTarget("app/components/pages/home/HomeHero.vue", "target", "layered")
-      ).toBeNull()
-      expect(
-        findExistingPatchTarget(
-          "layers/base/app/components/pages/home/HomeHero.vue",
-          "target",
-          "layered"
-        )
-      ).toContain("layers")
+    it("should copy everything outside content roots", () => {
+      const { template, arch } = nuxtLike({})
+      expect(shouldCopyFeaturePath("nuxt.config.ts", template, arch)).toBe(true)
     })
   })
 
   describe("applyFeatures", () => {
-    it("should run full pipeline", async () => {
-      vi.mocked(fs.existsSync).mockReturnValue(true)
-      vi.mocked(fs.readFileSync).mockReturnValue("{}")
+    it("should run copy → overwrite → patch pipeline in order", () => {
+      write("target/package.json", JSON.stringify({ dependencies: {}, devDependencies: {} }))
+      const features = applyAll(["tailwind", "pinia"])
 
-      await applyFeatures(["f"], "fdir", "tdir", "vue-pwa-template")
-      expect(fs.readFileSync).toHaveBeenCalled()
+      expect(features).toEqual(["demo-pages", "tailwind", "pinia"])
+      // overwrite phase: tailwind wins over demo-pages regardless of patch phase
+      expect(read("target/src/main.ts")).toContain("// tailwind main")
+      // marker patches applied afterwards
+      expect(read("target/src/main.ts")).toContain('import "tailwind"')
+      expect(read("target/src/main.ts")).toContain("app.use(pinia)")
+      // markers cleaned up
+      expect(read("target/src/main.ts")).not.toContain("@webstack")
+      // copy phase
+      expect(read("target/src/router.ts")).toContain("export const router")
+      // package.json merge
+      const pkg = JSON.parse(read("target/package.json"))
+      expect(pkg.dependencies).toMatchObject({ "vue-router": "latest", pinia: "latest" })
+      expect(pkg.devDependencies).toMatchObject({ tailwindcss: "latest" })
+      expect(pkg.scripts.test).toBe("vitest")
+    })
+
+    it("should keep baseline content without the overriding feature", () => {
+      applyAll(["demo-pages", "pinia"])
+      expect(read("target/src/main.ts")).toContain("// base main")
+      expect(read("target/src/main.ts")).toContain("app.use(pinia)")
+    })
+
+    it("should never create new files via overwrite", () => {
+      fs.rmSync(path.join(tmpDir, "target", "src", "main.ts"))
+      applyAll(["tailwind", "pinia"])
+      expect(fs.existsSync(path.join(tmpDir, "target", "src", "main.ts"))).toBe(false)
+    })
+
+    it("should support contentRoot copying", () => {
+      write(
+        "source3/stack.json",
+        JSON.stringify({
+          label: "Roots",
+          features: [{ value: "tests", label: "Tests" }],
+          contentRoot: "src"
+        })
+      )
+      write("source3/features/tests/patch.json", JSON.stringify({ copyContentRoot: true }))
+      write("source3/features/tests/src/__tests__/a.spec.ts", 'it("a")\n')
+
+      const template = readTemplateManifest(path.join(tmpDir, "source3"), "roots")
+      applyFeatures(
+        ["tests"],
+        template,
+        path.join(tmpDir, "source3", "features"),
+        path.join(tmpDir, "target3"),
+        resolveArchitecture(template)
+      )
+      expect(read("target3/src/__tests__/a.spec.ts")).toContain('it("a")')
+    })
+  })
+
+  describe("cleanupMarkers", () => {
+    it("should remove all marker comment styles and normalize blank lines", () => {
+      write(
+        "target/x.vue",
+        "/* @webstack:c */ // @webstack:l <!-- @webstack:h -->\nKeep\n\n\n\nEnd"
+      )
+      cleanupMarkers(path.join(tmpDir, "target"), "@webstack")
+      const content = read("target/x.vue")
+      expect(content).not.toContain("@webstack")
+      expect(content).toBe(" \nKeep\n\nEnd\n")
     })
   })
 })

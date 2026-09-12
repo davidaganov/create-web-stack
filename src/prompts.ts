@@ -1,8 +1,10 @@
-import { isCancel, multiselect, select, text } from "@clack/prompts"
+import { isCancel, multiselect, select, spinner, text } from "@clack/prompts"
 import { red } from "kolorist"
-import { getRecommendedFeatureIds, getTemplate, TEMPLATES } from "@/config/templates"
+import { getRecommendedFeatureIds, resolveArchitecture } from "@/core/features"
+import { loadTemplate } from "@/core/manifest"
+import { REGISTRY } from "@/config/registry"
 import { getDetectedPackageManager } from "@/utils/package"
-import type { BuildMode, ProjectAnswers, TemplateArchitecture } from "@/types"
+import type { ProjectAnswers } from "@/types"
 
 const cancel = (): never => {
   console.log(red("Operation cancelled."))
@@ -14,18 +16,21 @@ const requiredPrompt = async <T>(promise: Promise<T | symbol>): Promise<T> => {
   return !isCancel(result) ? result : cancel()
 }
 
-export const runPrompts = async (_cwd: string): Promise<ProjectAnswers> => {
+export const runPrompts = async (stackRoot: string): Promise<ProjectAnswers> => {
   const templateName = await requiredPrompt<string>(
     select({
       message: "Select a template:",
-      options: Object.entries(TEMPLATES).map(([value, template]) => ({
+      options: Object.entries(REGISTRY).map(([value, entry]) => ({
         value,
-        label: template.label
+        label: entry.label
       }))
     })
   )
 
-  const template = getTemplate(templateName)
+  const s = spinner()
+  s.start("Fetching template details…")
+  const { template } = await loadTemplate(templateName, { stackRoot })
+  s.stop(template.label)
 
   const defaultProjectName = templateName
   const projectName = await requiredPrompt<string>(
@@ -40,19 +45,21 @@ export const runPrompts = async (_cwd: string): Promise<ProjectAnswers> => {
     })
   )
 
-  let architecture: TemplateArchitecture | undefined
+  const arch = resolveArchitecture(template)
+
+  let architecture: string | undefined
 
   if (template.architectures?.length) {
-    architecture = await requiredPrompt<TemplateArchitecture>(
+    architecture = await requiredPrompt<string>(
       select({
         message: "Architecture:",
         options: template.architectures.map((a) => ({ value: a.value, label: a.label })),
-        initialValue: template.architectures[0].value
+        initialValue: arch.value
       })
     )
   }
 
-  const buildMode = await requiredPrompt<BuildMode>(
+  const buildMode = await requiredPrompt<ProjectAnswers["buildMode"]>(
     select({
       message: "Project mode:",
       options: [
@@ -66,7 +73,7 @@ export const runPrompts = async (_cwd: string): Promise<ProjectAnswers> => {
   let features: string[] = []
 
   if (buildMode === "recommended") {
-    features = getRecommendedFeatureIds(templateName)
+    features = getRecommendedFeatureIds(template)
   } else if (buildMode === "custom") {
     const initialValues = template.features.filter((f) => f.default === true).map((f) => f.value)
     const selected = await requiredPrompt<string[]>(

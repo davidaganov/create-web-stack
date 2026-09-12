@@ -1,85 +1,142 @@
 import fs from "node:fs"
-import { beforeEach, describe, expect, it, vi } from "vitest"
-import * as resolver from "@/core/resolver"
+import os from "node:os"
+import path from "node:path"
+import { afterEach, beforeEach, describe, expect, it } from "vitest"
 import { generateProject } from "@/core/generator"
+import { disposeTemplates } from "@/core/manifest"
+import type { TemplateManifest } from "@/types"
 
-vi.mock("node:fs")
-vi.mock("node:child_process")
-vi.mock("node:util", () => ({
-  promisify: (fn: any) => fn
-}))
+let tmpDir: string
+let sourcePath: string
 
-vi.mock("@/core/resolver", () => ({
-  resolveTemplateSource: vi.fn(),
-  DEFAULT_STACK_ROOT: "/root"
-}))
+const write = (rel: string, content: string): void => {
+  const file = path.join(sourcePath, rel)
+  fs.mkdirSync(path.dirname(file), { recursive: true })
+  fs.writeFileSync(file, content)
+}
 
-vi.mock("@/core/feature-engine", () => ({
-  applyFeatures: vi.fn()
-}))
-
-vi.mock("@/utils/file", () => ({
-  copy: vi.fn()
-}))
-
-vi.mock("@/utils/package", () => ({
-  updatePackageJson: vi.fn()
-}))
-
-vi.mock("@/config/templates", () => ({
-  getTemplate: vi.fn(() => ({
-    architectures: [{ value: "flat" }]
-  })),
-  computeSelectedFeatures: vi.fn(() => ["feat-1"]),
-  getFeatureAliases: vi.fn(() => ({}))
-}))
+const manifest: TemplateManifest = {
+  label: "Generator Fixture",
+  features: [
+    { value: "pinia", label: "Pinia", default: true },
+    { value: "tests", label: "Tests" }
+  ],
+  demoPagesFeature: "demo-pages",
+  featureOrder: [{ after: ["pinia"], before: ["tests"] }]
+}
 
 describe("core/generator", () => {
   beforeEach(() => {
-    vi.clearAllMocks()
-    vi.mocked(fs.existsSync).mockReturnValue(true)
+    tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "stack-generator-"))
+    // the resolver picks up a sibling of stackRoot, so place the fake template there
+    fs.mkdirSync(path.join(tmpDir, "stack"), { recursive: true })
+    sourcePath = path.join(tmpDir, "vue-fake-template")
+
+    write("stack.json", JSON.stringify(manifest))
+    write("template-empty/package.json", JSON.stringify({ name: "template", version: "1.0.0" }))
+    write("template-empty/src/main.ts", "// @webstack:import\n// @webstack:use\n")
+    write(
+      "features/demo-pages/patch.json",
+      JSON.stringify({
+        overwrite: ["src/main.ts"],
+        packageJson: { dependencies: ["vue-router"] }
+      })
+    )
+    write("features/demo-pages/src/main.ts", "// demo\n// @webstack:use\n")
+    write(
+      "features/pinia/patch.json",
+      JSON.stringify({
+        patches: [
+          {
+            file: "src/main.ts",
+            action: "insert-before-marker",
+            marker: "// @webstack:use",
+            lines: ["app.use(pinia)"]
+          }
+        ],
+        packageJson: { dependencies: ["pinia"] }
+      })
+    )
   })
 
-  describe("generateProject", () => {
-    it("should run full generation flow and cleanup tmpDir", async () => {
-      vi.mocked(resolver.resolveTemplateSource).mockResolvedValue({
-        sourcePath: "/tmp-dir",
-        tmpDir: "/tmp-dir"
-      })
-      vi.mocked(fs.statSync).mockReturnValue({ isDirectory: () => false } as any)
+  afterEach(() => {
+    disposeTemplates()
+    fs.rmSync(tmpDir, { recursive: true, force: true })
+  })
 
-      await generateProject({
-        templateName: "t",
-        projectName: "p",
-        targetDir: "/t",
-        buildMode: "recommended",
-        optionalFeatures: [],
-        install: false,
-        quiet: true
-      } as any)
-
-      expect(fs.rmSync).toHaveBeenCalledWith("/tmp-dir", expect.any(Object))
+  it("should generate a full project from a template source", async () => {
+    const result = await generateProject({
+      stackRoot: path.join(tmpDir, "stack"),
+      templateName: "vue-fake-template",
+      projectName: "my-project",
+      targetDir: path.join(tmpDir, "out", "full"),
+      buildMode: "recommended",
+      optionalFeatures: ["tests", "pinia"],
+      quiet: true
     })
 
-    it("should throw if source path is missing", async () => {
-      vi.mocked(resolver.resolveTemplateSource).mockResolvedValue({
-        sourcePath: "",
-        tmpDir: null
-      })
-      vi.mocked(fs.existsSync).mockReturnValue(false)
+    expect(result.selectedFeatures).toEqual(["pinia", "tests", "demo-pages"])
 
-      await expect(
-        generateProject({
-          templateName: "t",
-          projectName: "p",
-          targetDir: "/t",
-          buildMode: "recommended",
-          optionalFeatures: [],
-          install: false,
-          quiet: true,
-          sourcePath: null as any
-        } as any)
-      ).rejects.toThrow("Failed to resolve source path")
+    const target = path.join(tmpDir, "out", "full")
+    const main = fs.readFileSync(path.join(target, "src/main.ts"), "utf-8")
+    expect(main).toContain("// demo")
+    expect(main).toContain("app.use(pinia)")
+    expect(main).not.toContain("@webstack")
+
+    const pkg = JSON.parse(fs.readFileSync(path.join(target, "package.json"), "utf-8"))
+    expect(pkg.name).toBe("my-project")
+    expect(pkg.version).toBe("0.0.1")
+    expect(pkg.dependencies).toMatchObject({ "vue-router": "latest", pinia: "latest" })
+  })
+
+  it("should copy only the empty baseline in empty mode", async () => {
+    await generateProject({
+      stackRoot: path.join(tmpDir, "stack"),
+      templateName: "vue-fake-template",
+      projectName: "bare",
+      targetDir: path.join(tmpDir, "out", "empty"),
+      buildMode: "empty",
+      quiet: true
     })
+
+    const target = path.join(tmpDir, "out", "empty")
+    const main = fs.readFileSync(path.join(target, "src/main.ts"), "utf-8")
+    expect(main).toContain("@webstack:use")
+  })
+
+  it("should pick architecture-specific empty baseline", async () => {
+    write("template-empty-base/shared.ts", "export const shared = true\n")
+    write("template-empty-flat/nuxt.config.ts", "export default {}\n")
+    write("template-empty-layered/layers/base/app/tsconfig.json", "{}\n")
+
+    write(
+      "stack.json",
+      JSON.stringify({
+        ...manifest,
+        contentRoot: "app",
+        contentRoots: ["app", "layers"],
+        architectures: [
+          { value: "flat", label: "Flat", contentRoots: ["app"] },
+          { value: "layered", label: "Layered", contentRoots: ["app", "layers"] }
+        ],
+        demoPagesFeature: { flat: "demo-pages", layered: "demo-pages" }
+      })
+    )
+    disposeTemplates()
+
+    const targetDir = path.join(tmpDir, "out", "layered")
+    await generateProject({
+      stackRoot: path.join(tmpDir, "stack"),
+      templateName: "vue-fake-template",
+      projectName: "layered",
+      targetDir,
+      buildMode: "empty",
+      architecture: "layered",
+      quiet: true
+    })
+
+    expect(fs.existsSync(path.join(targetDir, "layers/base/app/tsconfig.json"))).toBe(true)
+    expect(fs.existsSync(path.join(targetDir, "shared.ts"))).toBe(true)
+    expect(fs.existsSync(path.join(targetDir, "nuxt.config.ts"))).toBe(false)
   })
 })

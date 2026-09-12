@@ -4,11 +4,16 @@ import path from "node:path"
 import { promisify } from "node:util"
 import { dim, yellow } from "kolorist"
 import { applyFeatures } from "@/core/feature-engine"
-import { DEFAULT_STACK_ROOT, resolveTemplateSource } from "@/core/resolver"
-import { computeSelectedFeatures, getFeatureAliases, getTemplate } from "@/config/templates"
+import {
+  computeSelectedFeatures,
+  resolveArchitecture,
+  resolveFeatureAliases
+} from "@/core/features"
+import { loadTemplate } from "@/core/manifest"
+import { DEFAULT_STACK_ROOT } from "@/core/resolver"
 import { copy } from "@/utils/file"
 import { getDetectedPackageManager, updatePackageJson } from "@/utils/package"
-import type { GenerateOptions, TemplateArchitecture } from "@/types"
+import type { GenerateOptions } from "@/types"
 
 const execAsync = promisify(exec)
 
@@ -37,10 +42,14 @@ const removeGeneratedArtifacts = (targetDir: string): void => {
   }
 }
 
+/**
+ * Copy the template's empty baseline: `template-empty-base` (optional shared
+ * layer), then `template-empty-<architecture>` or `template-empty`.
+ */
 export const copyTemplateEmpty = async (
   sourcePath: string,
   targetDir: string,
-  architecture: TemplateArchitecture = "flat"
+  architecture: string
 ): Promise<void> => {
   const basePath = path.join(sourcePath, "template-empty-base")
   if (fs.existsSync(basePath)) await copy(basePath, targetDir)
@@ -68,90 +77,63 @@ export const generateProject = async ({
   optionalFeatures = [],
   install = false,
   packageManager,
-  quiet = false,
-  repoUrl,
-  sourcePath: sourcePathOverride = null
-}: GenerateOptions & { repoUrl?: string; sourcePath?: string | null }): Promise<{
+  quiet = false
+}: GenerateOptions): Promise<{
   selectedFeatures: string[]
   sourcePath: string
   installFailed?: boolean
 }> => {
   const log = quiet ? () => {} : (...a: unknown[]) => console.log(...a)
-  const template = getTemplate(templateName)
-  const architecture = architectureInput ?? template.architectures?.[0]?.value ?? "flat"
-  const featureAliases = getFeatureAliases(templateName, architecture)
 
-  let tmpDir: string | null = null
-  let sourcePath = sourcePathOverride
+  const { template, sourcePath } = await loadTemplate(templateName, { stackRoot })
+  const arch = resolveArchitecture(template, architectureInput)
+  const aliases = resolveFeatureAliases(template, arch.value)
 
-  try {
-    if (!sourcePath) {
-      const resolved = await resolveTemplateSource(templateName, { stackRoot, repoUrl })
-      sourcePath = resolved.sourcePath
-      tmpDir = resolved.tmpDir
-    }
+  if (fs.existsSync(targetDir)) {
+    fs.rmSync(targetDir, { recursive: true, force: true })
+  }
 
-    if (!sourcePath) {
-      throw new Error("Failed to resolve source path")
-    }
+  fs.mkdirSync(targetDir, { recursive: true })
 
-    if (fs.existsSync(targetDir)) {
-      fs.rmSync(targetDir, { recursive: true, force: true })
-    }
+  await copyTemplateEmpty(sourcePath, targetDir, arch.value)
 
-    fs.mkdirSync(targetDir, { recursive: true })
+  const selectedFeatures = computeSelectedFeatures(
+    template,
+    buildMode,
+    optionalFeatures,
+    arch.value
+  )
 
-    await copyTemplateEmpty(sourcePath, targetDir, architecture)
+  if (selectedFeatures.length > 0) {
+    const featuresDir = path.join(sourcePath, "features")
 
-    const selectedFeatures = computeSelectedFeatures(
-      templateName,
-      buildMode,
-      optionalFeatures,
-      architecture
-    )
-
-    if (selectedFeatures.length > 0) {
-      const featuresDir = path.join(sourcePath, "features")
-
-      if (fs.existsSync(featuresDir)) {
-        await applyFeatures(
-          selectedFeatures,
-          featuresDir,
-          targetDir,
-          templateName,
-          featureAliases,
-          architecture
-        )
-      }
-    }
-
-    removeGeneratedArtifacts(targetDir)
-
-    await updatePackageJson(targetDir, projectName)
-
-    let installFailed = false
-
-    if (install) {
-      const pm = packageManager || getDetectedPackageManager()
-      log(`${pm} install → ${targetDir}`)
-      try {
-        await execAsync(`${pm} install`, { cwd: targetDir })
-        try {
-          await execAsync(`${pm} run format`, { cwd: targetDir })
-        } catch {
-          log(`(${pm} run format skipped or failed)`)
-        }
-      } catch {
-        installFailed = true
-        log(yellow(`Warning: Could not run "${pm} install". Is it installed?`))
-        log(dim("Project generated successfully, but dependencies must be installed manually."))
-      }
-    }
-
-    return { selectedFeatures, sourcePath, installFailed }
-  } finally {
-    if (tmpDir && fs.existsSync(tmpDir)) {
-      fs.rmSync(tmpDir, { recursive: true, force: true })
+    if (fs.existsSync(featuresDir)) {
+      applyFeatures(selectedFeatures, template, featuresDir, targetDir, arch, aliases)
     }
   }
+
+  removeGeneratedArtifacts(targetDir)
+
+  await updatePackageJson(targetDir, projectName)
+
+  let installFailed = false
+
+  if (install) {
+    const pm = packageManager || getDetectedPackageManager()
+    log(`${pm} install → ${targetDir}`)
+    try {
+      await execAsync(`${pm} install`, { cwd: targetDir })
+      try {
+        await execAsync(`${pm} run format`, { cwd: targetDir })
+      } catch {
+        log(`(${pm} run format skipped or failed)`)
+      }
+    } catch {
+      installFailed = true
+      log(yellow(`Warning: Could not run "${pm} install". Is it installed?`))
+      log(dim("Project generated successfully, but dependencies must be installed manually."))
+    }
+  }
+
+  return { selectedFeatures, sourcePath, installFailed }
 }

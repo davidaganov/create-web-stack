@@ -4,13 +4,21 @@ import { fileURLToPath } from "node:url"
 import { note, outro, spinner } from "@clack/prompts"
 import { bold, cyan, dim, green, yellow } from "kolorist"
 import { generateProject } from "@/core/generator"
-import { TEMPLATES } from "@/config/templates"
+import { disposeTemplates } from "@/core/manifest"
+import { getRegistryEntry } from "@/config/registry"
 import { getDetectedPackageManager } from "@/utils/package"
 import type { ProjectAnswers } from "@/types"
 import { runPrompts } from "@/prompts"
 
-const __dirname = path.dirname(fileURLToPath(import.meta.url))
-const stackRoot = path.resolve(__dirname, "..")
+const getDirname = () => {
+  try {
+    return path.dirname(fileURLToPath(import.meta.url))
+  } catch {
+    return process.cwd()
+  }
+}
+
+const stackRoot = path.resolve(getDirname(), "..")
 
 /**
  * Main execution flow
@@ -29,7 +37,7 @@ export const main = async (): Promise<void> => {
   console.log(banner)
 
   const cwd = process.cwd()
-  const answers: ProjectAnswers = await runPrompts(cwd)
+  const answers: ProjectAnswers = await runPrompts(stackRoot)
 
   const targetDir = path.join(cwd, answers.projectName)
   if (fs.existsSync(targetDir)) {
@@ -57,6 +65,7 @@ export const main = async (): Promise<void> => {
     installFailed = result.installFailed ?? false
   } catch (err) {
     s.stop(yellow("Generation failed"))
+    disposeTemplates()
     throw err
   }
 
@@ -76,15 +85,17 @@ export const main = async (): Promise<void> => {
   const nextSteps = `cd ${answers.projectName}${needInstall ? `\n${pm} install` : ""}\n${pm} run dev`
   note(nextSteps, "Next steps")
 
-  const templateDocs = TEMPLATES[answers.templateName]?.docsUrl
   const docsLines = [
-    templateDocs ? `Guide: ${templateDocs}` : undefined,
+    getRegistryEntry(answers.templateName).docsUrl
+      ? `Guide: ${getRegistryEntry(answers.templateName).docsUrl}`
+      : undefined,
     "Stack: https://aganov.dev/en/docs/about/projects/stack"
   ].filter((line): line is string => Boolean(line))
   note(docsLines.join("\n"), "Documentation")
 
   outro(green(bold("Success! Ready for coding.")))
 
+  disposeTemplates()
   process.exit(0)
 }
 

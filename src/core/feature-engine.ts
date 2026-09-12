@@ -1,8 +1,22 @@
 import fs from "node:fs"
 import path from "node:path"
-import { getTemplate, orderResolvedFeatures } from "@/config/templates"
+import { orderFeatures } from "@/core/features"
 import { copyDirSync } from "@/utils/file"
-import type { FeatureAliases, FeaturePatch, TemplateArchitecture } from "@/types"
+import type {
+  FeatureAliases,
+  FeaturePatch,
+  PatchOperation,
+  ResolvedArchitecture,
+  Template
+} from "@/types"
+
+export interface FeatureContext {
+  featuresDir: string
+  targetDir: string
+  template: Template
+  arch: ResolvedArchitecture
+  aliases: FeatureAliases
+}
 
 const resolveFeatureName = (feature: string, aliases: FeatureAliases): string =>
   aliases[feature] ?? feature
@@ -10,61 +24,23 @@ const resolveFeatureName = (feature: string, aliases: FeatureAliases): string =>
 const patchCache = new Map<string, FeaturePatch>()
 
 const readFeaturePatch = (featuresDir: string, feature: string): FeaturePatch => {
-  const cacheKey = path.join(featuresDir, feature, "patch.json")
-  const cached = patchCache.get(cacheKey)
+  const patchPath = path.join(featuresDir, feature, "patch.json")
+  const cached = patchCache.get(patchPath)
   if (cached) return cached
 
-  const patchPath = cacheKey
   if (!fs.existsSync(patchPath)) {
     const empty: FeaturePatch = {}
-    patchCache.set(cacheKey, empty)
+    patchCache.set(patchPath, empty)
     return empty
   }
 
   const patch: FeaturePatch = JSON.parse(fs.readFileSync(patchPath, "utf-8"))
-  patchCache.set(cacheKey, patch)
+  patchCache.set(patchPath, patch)
   return patch
 }
 
 export const clearFeaturePatchCache = (): void => {
   patchCache.clear()
-}
-
-export const findExistingPatchTarget = (
-  relativeFile: string,
-  targetDir: string,
-  architecture: TemplateArchitecture = "flat"
-): string | null => {
-  const direct = path.join(targetDir, relativeFile)
-  if (fs.existsSync(direct)) return direct
-  if (architecture !== "layered") return null
-  if (relativeFile.startsWith("app/")) return null
-  return null
-}
-
-const shouldSilenceMissingPatch = (
-  relativeFile: string,
-  architecture: TemplateArchitecture
-): boolean => {
-  if (architecture === "flat" && relativeFile.startsWith("layers/")) return true
-  if (architecture === "layered" && relativeFile.startsWith("app/")) return true
-  return false
-}
-
-export const shouldCopyFeaturePath = (
-  relativePath: string,
-  architecture: TemplateArchitecture,
-  layeredAppAllowlist: string[] = []
-): boolean => {
-  const p = relativePath.replace(/\\/g, "/")
-  if (architecture === "flat") return !p.startsWith("layers/")
-  if (p.startsWith("layers/")) return true
-  if (p.startsWith("app/")) {
-    return layeredAppAllowlist.some(
-      (prefix) => p === prefix.replace(/\/$/, "") || p.startsWith(prefix)
-    )
-  }
-  return true
 }
 
 export const resolveFeatures = (
@@ -99,7 +75,37 @@ export const resolveFeatures = (
   return order
 }
 
-const copyFeaturePath = (src: string, dest: string): void => {
+const matchesPath = (p: string, prefix: string): boolean => {
+  const normalized = prefix.replace(/\/$/, "")
+  return p === normalized || p.startsWith(`${normalized}/`)
+}
+
+/**
+ * Whether a project-relative path is part of the given architecture:
+ * paths inside a content root not included in the architecture are skipped,
+ * and paths under the main content root may be restricted by an allowlist.
+ */
+export const shouldCopyFeaturePath = (
+  relativePath: string,
+  template: Template,
+  arch: ResolvedArchitecture
+): boolean => {
+  const p = relativePath.replace(/\\/g, "/")
+
+  for (const root of template.contentRoots) {
+    if (p === root || p.startsWith(`${root}/`)) {
+      if (!arch.contentRoots.includes(root)) return false
+      if (root === template.contentRoot && arch.contentRootAllowlist) {
+        return arch.contentRootAllowlist.some((prefix) => matchesPath(p, prefix))
+      }
+      return true
+    }
+  }
+
+  return true
+}
+
+const copyPath = (src: string, dest: string): void => {
   if (!fs.existsSync(src)) return
   fs.mkdirSync(path.dirname(dest), { recursive: true })
   const stat = fs.statSync(src)
@@ -110,45 +116,58 @@ const copyFeaturePath = (src: string, dest: string): void => {
   }
 }
 
-export const copyFeatureFiles = async (
-  feature: string,
-  featuresDir: string,
-  targetDir: string,
-  contentRoot = "src",
-  architecture: TemplateArchitecture = "flat",
-  layeredAppAllowlist: string[] = []
-): Promise<void> => {
-  const featurePath = path.join(featuresDir, feature)
-  const patch = readFeaturePatch(featuresDir, feature)
-  const copyContentRoot = patch.copyContentRoot === true
+const copyContentRoots = (featurePath: string, ctx: FeatureContext): void => {
+  for (const root of ctx.arch.contentRoots) {
+    const src = path.join(featurePath, root)
+    if (!fs.existsSync(src)) continue
 
-  if (copyContentRoot) {
-    const appPath = path.join(featurePath, "app")
-    const srcPath = path.join(featurePath, "src")
-    const layersPath = path.join(featurePath, "layers")
+    const restricted = root === ctx.template.contentRoot && ctx.arch.contentRootAllowlist
 
-    if (contentRoot === "app" && fs.existsSync(appPath)) {
-      if (architecture === "flat") {
-        copyDirSync(appPath, path.join(targetDir, "app"))
-      } else {
-        for (const entry of fs.readdirSync(appPath)) {
-          const rel = `app/${entry}`
-          if (!shouldCopyFeaturePath(rel, architecture, layeredAppAllowlist)) continue
-          copyFeaturePath(path.join(appPath, entry), path.join(targetDir, "app", entry))
-        }
-      }
-    } else if (fs.existsSync(srcPath)) {
-      copyDirSync(srcPath, path.join(targetDir, contentRoot))
+    if (!restricted) {
+      copyDirSync(src, path.join(ctx.targetDir, root))
+      continue
     }
 
-    if (architecture === "layered" && fs.existsSync(layersPath)) {
-      copyDirSync(layersPath, path.join(targetDir, "layers"))
+    for (const entry of fs.readdirSync(src)) {
+      if (!shouldCopyFeaturePath(`${root}/${entry}`, ctx.template, ctx.arch)) continue
+      copyPath(path.join(src, entry), path.join(ctx.targetDir, root, entry))
     }
   }
+}
 
-  for (const file of patch.copy || []) {
-    if (!shouldCopyFeaturePath(file, architecture, layeredAppAllowlist)) continue
-    copyFeaturePath(path.join(featurePath, file), path.join(targetDir, file))
+const copyListedPaths = (featurePath: string, paths: string[], ctx: FeatureContext): void => {
+  for (const rel of paths) {
+    if (!shouldCopyFeaturePath(rel, ctx.template, ctx.arch)) continue
+    copyPath(path.join(featurePath, rel), path.join(ctx.targetDir, rel))
+  }
+}
+
+export const copyFeatureFiles = (feature: string, ctx: FeatureContext): void => {
+  const featurePath = path.join(ctx.featuresDir, feature)
+  const patch = readFeaturePatch(ctx.featuresDir, feature)
+
+  if (patch.copyContentRoot === true) {
+    copyContentRoots(featurePath, ctx)
+  }
+
+  copyListedPaths(featurePath, patch.copy || [], ctx)
+}
+
+/**
+ * The overwrite phase replaces files that already exist in the generated
+ * project (from `template-empty` or other features). It never creates new
+ * files — a feature that owns a file conditionally produced by another
+ * feature is not applied when that feature is absent.
+ */
+const overwriteFeatureFiles = (feature: string, ctx: FeatureContext): void => {
+  const featurePath = path.join(ctx.featuresDir, feature)
+  const patch = readFeaturePatch(ctx.featuresDir, feature)
+
+  for (const rel of patch.overwrite || []) {
+    if (!shouldCopyFeaturePath(rel, ctx.template, ctx.arch)) continue
+    const dest = path.join(ctx.targetDir, rel)
+    if (!fs.existsSync(dest)) continue
+    copyPath(path.join(featurePath, rel), dest)
   }
 }
 
@@ -172,110 +191,56 @@ const buildMarkerRegex = (marker: string): RegExp => {
   return new RegExp(escapeRegex(normalized).replace(/\\n/g, "\\n\\s*"), "g")
 }
 
-const markerMatches = (content: string, marker: string): boolean => buildMarkerRegex(marker).test(content)
+const markerMatches = (content: string, marker: string): boolean =>
+  buildMarkerRegex(marker).test(content)
 
-const applyMarkerPatch = (
-  content: string,
-  marker: string,
-  replacement: string,
-  action: string
-): string => {
-  const regex = buildMarkerRegex(marker)
-  const isReplace = action === "replace-marker" || action === "replace"
+const applyMarkerPatch = (content: string, patch: PatchOperation): string => {
+  const regex = buildMarkerRegex(patch.marker)
+  const replacement = patch.content || (patch.lines ? patch.lines.join("\n") : "")
 
-  if (isReplace) {
+  if (patch.action === "replace-marker") {
     return content.replace(regex, replacement)
   }
-  if (action === "insert-before-marker" || action === "insert-before") {
+  if (patch.action === "insert-before-marker") {
     return content.replace(regex, (match) => `${replacement}\n${match}`)
   }
-  if (action === "insert-after-marker" || action === "insert-after") {
-    return content.replace(regex, (match) => `${match}\n${replacement}`)
-  }
-  return content
+  return content.replace(regex, (match) => `${match}\n${replacement}`)
 }
 
-export const applyFeaturePatches = (
-  feature: string,
-  featuresDir: string,
-  targetDir: string,
-  architecture: TemplateArchitecture = "flat"
-): void => {
-  const patch = readFeaturePatch(featuresDir, feature)
-  const patches = patch.patches || []
+export const applyFeaturePatches = (feature: string, ctx: FeatureContext): void => {
+  const patch = readFeaturePatch(ctx.featuresDir, feature)
 
   for (const file of patch.remove || []) {
-    const filePath = path.join(targetDir, file)
+    const filePath = path.join(ctx.targetDir, file)
     if (fs.existsSync(filePath)) {
       fs.rmSync(filePath, { recursive: true, force: true })
     }
   }
 
-  for (const p of patches) {
-    const filePath = findExistingPatchTarget(p.file, targetDir, architecture)
-    if (!filePath) {
-      if (!p.optional && !shouldSilenceMissingPatch(p.file, architecture)) {
-        console.warn(`  Skip patch: ${p.file} not found`)
-      }
-      continue
-    }
+  for (const op of patch.patches || []) {
+    const filePath = path.join(ctx.targetDir, op.file)
+    const expected = shouldCopyFeaturePath(op.file, ctx.template, ctx.arch)
 
-    if (p.action === "replace-entire") {
-      fs.writeFileSync(filePath, p.content || "", "utf-8")
+    if (!fs.existsSync(filePath)) {
+      if (!op.optional && expected) {
+        console.warn(`  Skip patch: ${op.file} not found`)
+      }
       continue
     }
 
     let content = fs.readFileSync(filePath, "utf-8")
     content = content.replace(/\r\n/g, "\n")
-    const marker = p.marker || p.target
-    if (!marker) continue
 
-    const replacement = p.content || (p.lines ? p.lines.join("\n") : "")
-
-    if (!markerMatches(content, marker)) {
-      if (!p.optional && !shouldSilenceMissingPatch(p.file, architecture)) {
-        console.warn(`  Marker not found in ${p.file}: "${marker}"`)
+    if (!markerMatches(content, op.marker)) {
+      if (!op.optional && expected) {
+        console.warn(`  Marker not found in ${op.file}: "${op.marker}"`)
       }
       continue
     }
 
-    content = applyMarkerPatch(content, marker, replacement, p.action)
-
+    content = applyMarkerPatch(content, op)
     fs.writeFileSync(filePath, content, "utf-8")
   }
-}
-
-export const cleanupMarkers = (targetDir: string): void => {
-  const markerRegex = /\/\/\s*@webstack:[^\n]*/g
-  const htmlMarkerRegex = /<!--\s*@webstack:[^\n]*-->/g
-  const cssMarkerRegex = /\/\*\s*@webstack:[^*]*\*\//g
-
-  const processFile = (filePath: string) => {
-    if (!fs.existsSync(filePath)) return
-    const stat = fs.statSync(filePath)
-
-    if (stat.isDirectory()) {
-      for (const entry of fs.readdirSync(filePath)) {
-        processFile(path.join(filePath, entry))
-      }
-      return
-    }
-
-    const ext = path.extname(filePath)
-    if (![".ts", ".js", ".vue", ".json", ".html", ".css", ".astro"].includes(ext)) return
-
-    let content = fs.readFileSync(filePath, "utf-8")
-    content = content.replace(/\r\n/g, "\n")
-    content = content.replace(markerRegex, "")
-    content = content.replace(htmlMarkerRegex, "")
-    content = content.replace(cssMarkerRegex, "")
-    content = content.replace(/\n{3,}/g, "\n\n")
-    content = content.trimEnd() + "\n"
-
-    fs.writeFileSync(filePath, content, "utf-8")
-  }
-
-  processFile(targetDir)
 }
 
 export const applyPackageJsonChanges = (
@@ -310,39 +275,74 @@ export const applyPackageJsonChanges = (
   fs.writeFileSync(pkgPath, JSON.stringify(pkg, null, 2) + "\n", "utf-8")
 }
 
-export const applyFeatures = async (
-  selectedFeatures: string[],
-  featuresDir: string,
-  targetDir: string,
-  templateName: string,
-  aliases: FeatureAliases = {},
-  architecture: TemplateArchitecture = "flat"
-): Promise<void> => {
-  clearFeaturePatchCache()
+export const cleanupMarkers = (targetDir: string, marker = "@webstack"): void => {
+  const token = escapeRegex(marker)
+  const markerRegex = new RegExp(`//\\s*${token}:[^\\n]*`, "g")
+  const htmlMarkerRegex = new RegExp(`<!--\\s*${token}:[^\\n]*-->`, "g")
+  const cssMarkerRegex = new RegExp(`/\\*\\s*${token}:[^*]*\\*/`, "g")
 
-  const template = getTemplate(templateName)
-  const contentRoot = template.contentRoot ?? "src"
-  const layeredAppAllowlist = template.layeredAppAllowlist ?? []
-  const features = orderResolvedFeatures(
-    templateName,
-    resolveFeatures(selectedFeatures, featuresDir, aliases)
-  )
+  const processFile = (filePath: string) => {
+    if (!fs.existsSync(filePath)) return
+    const stat = fs.statSync(filePath)
 
-  for (const feature of features) {
-    await copyFeatureFiles(
-      feature,
-      featuresDir,
-      targetDir,
-      contentRoot,
-      architecture,
-      layeredAppAllowlist
-    )
+    if (stat.isDirectory()) {
+      for (const entry of fs.readdirSync(filePath)) {
+        processFile(path.join(filePath, entry))
+      }
+      return
+    }
+
+    const ext = path.extname(filePath)
+    if (![".ts", ".js", ".vue", ".json", ".html", ".css", ".astro"].includes(ext)) return
+
+    let content = fs.readFileSync(filePath, "utf-8")
+    content = content.replace(/\r\n/g, "\n")
+    content = content.replace(markerRegex, "")
+    content = content.replace(htmlMarkerRegex, "")
+    content = content.replace(cssMarkerRegex, "")
+    content = content.replace(/\n{3,}/g, "\n\n")
+    content = content.trimEnd() + "\n"
+
+    fs.writeFileSync(filePath, content, "utf-8")
   }
 
+  processFile(targetDir)
+}
+
+/**
+ * Full feature pipeline:
+ *   copy (per feature, in order) → overwrite (per feature, in order) →
+ *   patches (per feature, in order) → package.json → marker cleanup.
+ *
+ * The `overwrite` phase runs after every feature has copied its content, so an
+ * overriding feature always wins regardless of feature order — the same
+ * semantics the old inline `replace-entire` patches had, but with real files.
+ */
+export const applyFeatures = (
+  selectedFeatures: string[],
+  template: Template,
+  featuresDir: string,
+  targetDir: string,
+  arch: ResolvedArchitecture,
+  aliases: FeatureAliases = {}
+): string[] => {
+  clearFeaturePatchCache()
+
+  const ctx: FeatureContext = { featuresDir, targetDir, template, arch, aliases }
+  const features = orderFeatures(template, resolveFeatures(selectedFeatures, featuresDir, aliases))
+
   for (const feature of features) {
-    applyFeaturePatches(feature, featuresDir, targetDir, architecture)
+    copyFeatureFiles(feature, ctx)
+  }
+  for (const feature of features) {
+    overwriteFeatureFiles(feature, ctx)
+  }
+  for (const feature of features) {
+    applyFeaturePatches(feature, ctx)
   }
 
   applyPackageJsonChanges(features, featuresDir, targetDir)
-  cleanupMarkers(targetDir)
+  cleanupMarkers(targetDir, template.marker)
+
+  return features
 }

@@ -1,21 +1,10 @@
 export type BuildMode = "recommended" | "custom" | "empty"
-export type TemplateArchitecture = "flat" | "layered"
 export type PackageManager = "npm" | "pnpm" | "yarn" | "bun"
 
 export interface Feature {
   value: string
   label: string
   default?: boolean
-}
-
-export interface ArchitectureOption {
-  value: TemplateArchitecture
-  label: string
-}
-
-export interface DemoPagesFeatureConfig {
-  flat: string
-  layered: string
 }
 
 export interface FeatureOrderRule {
@@ -31,40 +20,85 @@ export interface AutoFeatureRule {
   }
 }
 
-export interface Template {
+/**
+ * Architecture-specific copy rules.
+ *
+ * - `contentRoots`: which top-level source directories this architecture includes
+ *   (subset of the template's `contentRoots`).
+ * - `contentRootAllowlist`: when present, files under the main `contentRoot` are
+ *   only copied when they match one of these prefixes.
+ */
+export interface ArchitectureConfig {
+  value: string
   label: string
-  docsUrl?: string
-  genScript?: string
-  repoUrl?: string
+  contentRoots?: string[]
+  contentRootAllowlist?: string[]
+}
+
+/**
+ * Manifest (`stack.json`) living in the root of each template repository.
+ * Everything the generator needs to know about a template is declared here —
+ * the stack package contains zero template-specific logic.
+ */
+export interface TemplateManifest {
+  label: string
+  /** Main source directory of generated projects. Default: "src". */
   contentRoot?: string
-  architectures?: ArchitectureOption[]
+  /** All top-level source directories features may provide. Default: [contentRoot]. */
+  contentRoots?: string[]
+  /** Namespace of copy/patch markers. Default: "@webstack". */
+  marker?: string
+  /** User-selectable optional features. */
   features: Feature[]
-  demoPagesFeature?: string | DemoPagesFeatureConfig
+  /**
+   * Baseline feature applied in "recommended" and "custom" modes.
+   * Either a single id or a per-architecture map of ids.
+   */
+  demoPagesFeature?: string | Record<string, string>
+  /** Ordering rules for copy/patch phases. */
   featureOrder?: FeatureOrderRule[]
-  applyTailwindLast?: boolean
+  /** Features added automatically when their `when` conditions match. */
   autoFeatures?: AutoFeatureRule[]
-  layeredAppAllowlist?: string[]
+  /** Feature id aliases (e.g. shared patch contracts across templates). */
+  aliases?: Record<string, string>
+  /** Selectable project architectures. */
+  architectures?: ArchitectureConfig[]
+}
+
+/** Manifest resolved against defaults, ready to be consumed by the engine. */
+export interface Template extends TemplateManifest {
+  id: string
+  contentRoot: string
+  contentRoots: string[]
+  marker: string
+}
+
+/** Architecture resolved against the template manifest. */
+export interface ResolvedArchitecture {
+  value: string
+  contentRoots: string[]
+  contentRootAllowlist?: string[]
 }
 
 export interface ProjectAnswers {
   templateName: string
   projectName: string
   buildMode: BuildMode
-  architecture?: TemplateArchitecture
+  architecture?: string
   features: string[]
   install: boolean
   packageManager?: PackageManager
 }
 
 export interface GenerateOptions {
-  stackRoot: string
+  stackRoot?: string
   templateName: string
   projectName: string
   targetDir: string
   buildMode: BuildMode
-  architecture?: TemplateArchitecture
-  optionalFeatures: string[]
-  install: boolean
+  architecture?: string
+  optionalFeatures?: string[]
+  install?: boolean
   packageManager?: PackageManager
   quiet?: boolean
 }
@@ -74,18 +108,12 @@ export interface ResolvedSource {
   tmpDir: string | null
 }
 
+export type PatchAction = "replace-marker" | "insert-before-marker" | "insert-after-marker"
+
 export interface PatchOperation {
   file: string
-  action:
-    | "replace"
-    | "replace-entire"
-    | "replace-marker"
-    | "insert-before"
-    | "insert-before-marker"
-    | "insert-after"
-    | "insert-after-marker"
-  target?: string
-  marker?: string
+  action: PatchAction
+  marker: string
   content?: string
   lines?: string[]
   optional?: boolean
@@ -93,9 +121,16 @@ export interface PatchOperation {
 
 export interface FeaturePatch {
   name?: string
+  description?: string
   requires?: string[]
   copyContentRoot?: boolean
   copy?: string[]
+  /**
+   * Files that replace same-named files already present in the generated
+   * project (from `template-empty` or other features). Missing targets are
+   * skipped — overwrites never create new files.
+   */
+  overwrite?: string[]
   remove?: string[]
   patches?: PatchOperation[]
   packageJson?: {
